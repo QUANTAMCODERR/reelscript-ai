@@ -9,17 +9,31 @@ const execFileAsync = promisify(execFile);
 const AUDIO_TIMEOUT = 60_000;
 const MAX_AUDIO_SIZE = 25_000_000;
 
-export interface ExtractedAudio {
+const SAMPLE_RATE = 16000;
+const CHANNELS = 1;
+
+type AudioFormat = "mp3" | "flac";
+
+interface BaseExtractedAudio {
   filePath: string;
   fileSize: number;
-  format: "mp3";
   sampleRate: number;
   channels: number;
-  bitrate: number;
   cleanup: () => Promise<void>;
 }
 
+export interface ExtractedAudio extends BaseExtractedAudio {
+  format: "mp3";
+  bitrate: number;
+}
+
+export interface LosslessExtractedAudio extends BaseExtractedAudio {
+  format: "flac";
+  bitDepth: number;
+}
+
 // Check FFmpeg availability
+
 export async function checkAudioEngine(): Promise<string> {
   try {
     const { stdout } = await execFileAsync(
@@ -40,11 +54,12 @@ export async function checkAudioEngine(): Promise<string> {
   }
 }
 
-// Extract audio from a server-managed media file
-export async function extractAudio(
-  inputFilePath: string
-): Promise<ExtractedAudio> {
-  // Validate input file
+// Shared audio extraction engine
+
+async function extractAudioFile(
+  inputFilePath: string,
+  format: AudioFormat
+): Promise<BaseExtractedAudio> {
   const inputStats = await stat(inputFilePath);
 
   if (!inputStats.isFile() || inputStats.size === 0) {
@@ -55,7 +70,7 @@ export async function extractAudio(
 
   const outputFilePath = join(
     directory,
-    `speech-${randomUUID()}.mp3`
+    `speech-${randomUUID()}.${format}`
   );
 
   const cleanup = async () => {
@@ -64,8 +79,24 @@ export async function extractAudio(
     });
   };
 
+  const codecOptions =
+    format === "flac"
+      ? [
+          "-c:a",
+          "flac",
+          "-sample_fmt",
+          "s16",
+          "-compression_level",
+          "5",
+        ]
+      : [
+          "-c:a",
+          "libmp3lame",
+          "-b:a",
+          "48k",
+        ];
+
   try {
-    // Convert media to compressed audio
     await execFileAsync(
       "ffmpeg",
       [
@@ -74,43 +105,42 @@ export async function extractAudio(
         "error",
         "-nostdin",
 
-        // Allow local files only
+        // Only local media files
         "-protocol_whitelist",
         "file,pipe",
 
-        // Input media
+        // Input
         "-i",
         inputFilePath,
 
-        // Select first audio track
+        // Select first audio stream
         "-map",
         "0:a:0",
 
-        // Remove video
+        // Disable unnecessary streams
         "-vn",
+        "-sn",
+        "-dn",
 
         // Mono audio
         "-ac",
-        "1",
+        String(CHANNELS),
 
-        // Sample rate
+        // Whisper-compatible sample rate
         "-ar",
-        "16000",
+        String(SAMPLE_RATE),
 
-        // MP3 codec
-        "-c:a",
-        "libmp3lame",
-
-        // Audio bitrate
-        "-b:a",
-        "48k",
+        // Codec configuration
+        ...codecOptions,
 
         // Remove unnecessary metadata
         "-map_metadata",
         "-1",
 
-        // Output file
+        // Prevent overwriting existing files
         "-n",
+
+        // Output
         outputFilePath,
       ],
       {
@@ -121,24 +151,25 @@ export async function extractAudio(
       }
     );
 
-    // Verify extracted audio
     const audioStats = await stat(outputFilePath);
 
     if (!audioStats.isFile() || audioStats.size === 0) {
-      throw new Error("Extracted audio is empty or invalid.");
+      throw new Error(
+        "Extracted audio is empty or invalid."
+      );
     }
 
     if (audioStats.size > MAX_AUDIO_SIZE) {
-      throw new Error("Audio exceeds the maximum file size.");
+      throw new Error(
+        "Audio exceeds the maximum file size."
+      );
     }
 
     return {
       filePath: outputFilePath,
       fileSize: audioStats.size,
-      format: "mp3",
-      sampleRate: 16000,
-      channels: 1,
-      bitrate: 48,
+      sampleRate: SAMPLE_RATE,
+      channels: CHANNELS,
       cleanup,
     };
   } catch (error) {
@@ -148,11 +179,48 @@ export async function extractAudio(
 
     console.error(
       "Audio extraction failed:",
-      error instanceof Error ? error.message : "Unknown error"
+      error instanceof Error
+        ? error.message
+        : "Unknown error"
     );
 
     throw new Error(
-      "Unable to extract audio. The media file may be invalid or contain no audio track."
+      "Unable to extract audio. The media file may be invalid, too large, or contain no audio track."
     );
   }
+}
+
+// Existing MP3 extraction
+// Preserves compatibility with existing API routes
+
+export async function extractAudio(
+  inputFilePath: string
+): Promise<ExtractedAudio> {
+  const audio = await extractAudioFile(
+    inputFilePath,
+    "mp3"
+  );
+
+  return {
+    ...audio,
+    format: "mp3",
+    bitrate: 48,
+  };
+}
+
+// New lossless FLAC extraction
+
+export async function extractLosslessAudio(
+  inputFilePath: string
+): Promise<LosslessExtractedAudio> {
+  const audio = await extractAudioFile(
+    inputFilePath,
+    "flac"
+  );
+
+  return {
+    ...audio,
+    format: "flac",
+    bitDepth: 16,
+  };
 }
